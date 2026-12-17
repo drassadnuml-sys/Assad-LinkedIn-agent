@@ -608,13 +608,17 @@ with st.sidebar:
             st.caption(f"Sign-in valid for about {days} days (this browser session only).")
         st.button("Disconnect", on_click=cb_disconnect)
     else:
+        auth_url = linkedin_auth_url()
+        # target="_top": LinkedIn refuses to load inside a frame, and Streamlit Cloud
+        # shows apps inside a frame, so the sign-in must take over the whole tab.
         st.markdown(
-            f'<a href="{linkedin_auth_url()}" target="_self" style="display:block;'
+            f'<a href="{auth_url}" target="_top" style="display:block;'
             "text-align:center;background:#0A66C2;color:#fff;padding:0.55rem;"
             'border-radius:8px;text-decoration:none;font-weight:600;">Sign in with LinkedIn</a>',
             unsafe_allow_html=True,
         )
         st.caption("Sign in before generating: the sign-in reloads the page.")
+        st.link_button("Button not working? Sign in in a new tab", auth_url)
 
 # ---- Brief form -------------------------------------------------------------
 st.title("✍️ LinkedIn Post Generator")
