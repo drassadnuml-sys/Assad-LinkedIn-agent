@@ -368,9 +368,11 @@ Rules:
   Every bullet is specific: a cause with its mechanism, or an action with who does it and
   how. No slogans, no vague lines that could fit any topic ("this impacts growth"),
   no two bullets that say the same thing. Prefer 2-3 strong bullets over 4 weak ones.
-- LEARNING VALUE: the reader should finish knowing something new they can use or
-  explain to someone else: a clear cause-and-effect, a simple framework, an example, or
-  an analogy. No fluff, no filler sentences.
+- LEARNING VALUE (make it HIGHLY informative): pack the post with 6-10 genuinely useful
+  insights. Every line carries one concrete idea: a definition in plain words, a mechanism
+  ("X happens because Y"), a real-world example, a simple framework, a practical step, a
+  common mistake and its fix, or a memorable analogy. The reader should finish able to
+  explain the topic to a friend or use it today. Zero fluff, zero motivational filler.
 - ACCURACY (very important): do NOT write any percentage, statistic, survey result,
   ranking, year, amount of money or "X out of Y" number unless it appears in the user's
   facts. Do NOT say a report, study, university, ministry, HEC or any organisation
@@ -415,28 +417,103 @@ def list_groq_models(api_key: str) -> list:
         return FALLBACK_MODELS
 
 
-def _parse_json(raw: str) -> dict:
+def _repair_json(raw: str):
+    """Best-effort fix for JSON that was cut off or slightly malformed. Returns dict or None."""
     raw = (raw or "").strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", raw, flags=re.S)
-        if not m:
-            raise ValueError("The model did not return JSON. Try again or pick another model.")
-        return json.loads(m.group(0))
+    start = raw.find("{")
+    if start < 0:
+        return None
+    raw = raw[start:]
+    end = raw.rfind("}")
+    for cand in ([raw[: end + 1]] if end > 0 else []) + [raw]:
+        try:
+            return json.loads(re.sub(r",\s*([}\]])", r"\1", cand))
+        except json.JSONDecodeError:
+            pass
+    # close an unfinished string / arrays / objects, cutting back to the last complete item
+    text = raw
+    for _ in range(40):
+        stack, in_str, esc = [], False, False
+        for ch in text:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack:
+                stack.pop()
+        fixed = text + ('"' if in_str else "")
+        fixed = re.sub(r'[\s,:]+$', "", fixed)
+        fixed = re.sub(r',\s*"[^"]*"$', "", fixed)  # a key with no value
+        fixed = re.sub(r",\s*([}\]])", r"\1", fixed + "".join(reversed(stack)))
+        try:
+            out = json.loads(fixed)
+            return out if isinstance(out, dict) else None
+        except json.JSONDecodeError:
+            cut = max(text.rfind(","), text.rfind("\n"))
+            if cut <= 1:
+                return None
+            text = text[:cut]
+    return None
+
+
+def _parse_json(raw: str) -> dict:
+    out = _repair_json(raw)
+    if out is None:
+        raise ValueError("The model did not return JSON. Try again or pick another model.")
+    return out
+
+
+def _failed_generation(e: Exception) -> str:
+    """Groq puts the rejected text in the error body when JSON mode fails."""
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict) and err.get("failed_generation"):
+            return str(err["failed_generation"])
+    m = re.search(r"'failed_generation':\s*'(.*)'\s*}", str(e), re.S)
+    return m.group(1) if m else ""
 
 
 def groq_json(client, model: str, messages: list, temperature: float) -> dict:
-    kwargs = dict(model=model, messages=messages, temperature=temperature, max_tokens=2048)
-    try:
-        resp = client.chat.completions.create(response_format={"type": "json_object"}, **kwargs)
-    except Exception as e:  # some models don't support JSON mode -> retry without it
-        msg = str(e).lower()
-        if "response_format" not in msg and "json" not in msg:
-            raise
-        resp = client.chat.completions.create(**kwargs)
-    return _parse_json(resp.choices[0].message.content)
+    """Ask for JSON and never give up easily: repair, retry, then try a backup model."""
+    models = [model] + [m for m in ("llama-3.3-70b-versatile", "openai/gpt-oss-120b") if m != model]
+    last_err = None
+    for attempt, mdl in enumerate([models[0], models[0]] + models[1:2]):
+        kwargs = dict(model=mdl, messages=messages, temperature=temperature if attempt == 0 else 0.3,
+                      max_tokens=6000)
+        try:
+            try:
+                resp = client.chat.completions.create(response_format={"type": "json_object"}, **kwargs)
+                raw = resp.choices[0].message.content
+            except Exception as e:  # JSON mode rejected the reply, or isn't supported
+                low = str(e).lower()
+                if "json" not in low and "response_format" not in low:
+                    raise
+                raw = _failed_generation(e)
+                if not _repair_json(raw):
+                    msgs = messages + [{"role": "user", "content": "Reply with ONLY the JSON object, no other text."}]
+                    resp = client.chat.completions.create(**dict(kwargs, messages=msgs))
+                    raw = resp.choices[0].message.content
+            out = _repair_json(raw)
+            if out:
+                return out
+            last_err = ValueError("The model did not return JSON.")
+        except Exception as e:
+            low = str(e).lower()
+            if "401" in low or "invalid api key" in low:
+                raise
+            last_err = e
+            if "429" in low or "rate limit" in low:
+                time.sleep(2)
+    raise last_err or ValueError("The model did not return JSON. Try again or pick another model.")
 
 
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
@@ -519,7 +596,18 @@ those facts. You may explain what a fact means in plain words and connect facts 
 but never add any new fact, number, name, date, study or source. Copy numbers exactly. When
 a sentence uses a research or news fact, name its source briefly in brackets, e.g.
 "(World Bank)" or "(Khan et al., 2021)". If the facts are not enough for a section, leave
-that section out rather than inventing.
+that section out rather than inventing. Keep it focused: do not compare countries or
+options unless the facts themselves are a comparison.
+
+"""
+
+GROUNDED_MODE = """GROUNDED MODE: the SOURCE FACTS below were checked against Wikipedia and the news.
+Use them for every specific number, name, date, event or claim about what happened.
+Around them, TEACH with widely accepted, textbook-level knowledge: clear definitions, how it
+works step by step, causes and effects, concrete examples, simple frameworks, practical tips
+and common mistakes. Never invent statistics, studies, quotes, rankings or sources. Do not
+compare countries unless the facts are a comparison. Do not mention "sources" or "facts"
+in the post itself.
 
 """
 
@@ -593,10 +681,12 @@ def generate_post(api_key: str, model: str, temperature: float, brief: dict) -> 
     )
     src = brief.get("source_facts") or []
     if src:
-        user_msg += "\n\nSOURCE FACTS (the ONLY information you may use):\n" + "\n".join(
+        user_msg += ("\n\nSOURCE FACTS (checked; use them for all specifics):\n" if brief.get("grounded")
+                     else "\n\nSOURCE FACTS (the ONLY information you may use):\n") + "\n".join(
             f"[{f['id']}] {f['text']} — {f['source']}" for f in src)
     system = (
-        (FACTS_MODE if src else "") + SYSTEM_PROMPT.replace("{target}", str(target))
+        ((GROUNDED_MODE if brief.get("grounded") else FACTS_MODE) if src else "")
+        + SYSTEM_PROMPT.replace("{target}", str(target))
         .replace("{style}", STYLES[brief["style"]])
         .replace("{template}", TEMPLATES[brief["template"]])
     )
@@ -690,7 +780,7 @@ def generate_post(api_key: str, model: str, temperature: float, brief: dict) -> 
         first, _, rest = hook.partition("\n")
         hook = f"**{first}**" + (f"\n{rest}" if rest else "")
     text, trimmed = fit_to_limit(hook, body, cta, tags, brief["bold"])
-    if src:
+    if src and (brief.get("add_sources") or not brief.get("grounded")):
         text = insert_before_hashtags(text, sources_line(src))
     return {
         "warnings": left_over,
@@ -784,21 +874,25 @@ def wb_latest(code: str, iso3: str):
     return None
 
 
-def fetch_worldbank(topic: str, country: str) -> list:
+def fetch_worldbank(topic: str, country: str, codes: list | None = None, compare: bool = False) -> list:
     low = topic.lower()
     iso3, iso2 = COUNTRIES[country]
     picked, seen = [], set()
-    for keys, code, label, unit in WB_INDICATORS:
-        if any(k in low for k in keys) and code not in seen:
-            picked.append((code, label, unit))
-            seen.add(code)
-        if len(picked) == 3:
-            break
+    if codes is not None:  # chosen by the research planner
+        lookup = {code: (code, label, unit) for _, code, label, unit in WB_INDICATORS}
+        picked = [lookup[c] for c in codes if c in lookup][:2]
+    else:
+        for keys, code, label, unit in WB_INDICATORS:
+            if any(k in low for k in keys) and code not in seen:
+                picked.append((code, label, unit))
+                seen.add(code)
+            if len(picked) == 2:
+                break
     facts = []
     for code, label, unit in picked:
         try:
             mine = wb_latest(code, iso3)
-            world = wb_latest(code, "WLD") if iso3 != "WLD" else None
+            world = wb_latest(code, "WLD") if (compare and iso3 != "WLD") else None
         except Exception:
             continue
         if not mine:
@@ -823,7 +917,7 @@ def _sentences(text: str) -> list:
 
 def fetch_wikipedia(query: str) -> list:
     r = _get("https://en.wikipedia.org/w/api.php", params={
-        "action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 2})
+        "action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 1})
     titles = [x["title"] for x in r.json().get("query", {}).get("search", [])]
     facts = []
     for n, title in enumerate(titles):
@@ -832,7 +926,7 @@ def fetch_wikipedia(query: str) -> list:
             "titles": title, "format": "json"})
         pages = r2.json().get("query", {}).get("pages", {})
         extract = next(iter(pages.values()), {}).get("extract", "") if pages else ""
-        for sent in _sentences(extract)[: (3 if n == 0 else 2)]:
+        for sent in _sentences(extract)[:3]:
             facts.append({
                 "kind": "background", "text": sent[:320], "source": f"Wikipedia: {title}",
                 "short": "Wikipedia", "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
@@ -846,11 +940,11 @@ _FINDING_RE = re.compile(r"\b(we find|found|find that|results? (show|suggest|ind
 
 def fetch_openalex(query: str) -> list:
     r = _get("https://api.openalex.org/works", params={
-        "search": query, "per-page": 6, "filter": "has_abstract:true,from_publication_date:2012-01-01",
+        "search": query, "per-page": 5, "filter": "has_abstract:true,from_publication_date:2012-01-01",
         "select": "title,publication_year,cited_by_count,doi,id,authorships,primary_location,abstract_inverted_index",
         "mailto": "linkedin-post-generator@example.com"})
     facts = []
-    for w in r.json().get("results", [])[:6]:
+    for w in r.json().get("results", [])[:5]:
         inv = w.get("abstract_inverted_index") or {}
         pos = sorted((p, word) for word, ps in inv.items() for p in ps)
         abstract = " ".join(word for _, word in pos)
@@ -871,7 +965,7 @@ def fetch_openalex(query: str) -> list:
             "short": f"{last} et al. ({year})", "url": w.get("doi") or w.get("id") or "",
         })
     facts.sort(key=lambda f: -int(re.search(r"cited (\d+)", f["source"]).group(1)))
-    return facts[:4]
+    return facts[:8]
 
 
 def fetch_news(query: str, country: str) -> list:
@@ -919,18 +1013,91 @@ SOURCE_OPTIONS = {
 }
 
 
+PLANNER_PROMPT = """You plan web research for a LinkedIn post. You do NOT write the post.
+Return ONLY JSON:
+{
+  "core": "the topic in 3-6 words",
+  "must_words": ["2-4 words that a relevant source MUST mention"],
+  "wikipedia": "the best Wikipedia search phrase (an encyclopedia topic, 2-5 words)",
+  "papers": "the best academic search phrase (3-7 words, research vocabulary)",
+  "news": "the best news search phrase (3-6 words, as a journalist would write it)",
+  "indicators": ["0-3 codes from the list below that DIRECTLY measure the topic, else []"],
+  "country": "the country the topic is about, or empty"
+}
+World Bank indicator codes you may choose from:
+""" + "\n".join(f"{code}: {label}" for _, code, label, _ in WB_INDICATORS)
+
+JUDGE_PROMPT = """Rate how relevant each numbered fact is for a LinkedIn post about the TOPIC.
+10 = directly about the topic and useful; 7 = clearly related; 4 = same general area but off the
+point; 0 = unrelated. Be strict: a fact about a different country, a different field, or a
+different meaning of the same word scores 0-3.
+Return ONLY JSON: {"scores": {"<id>": <0-10>, ...}}"""
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def research(topic: str, keywords: str, country: str, sources: tuple, tavily_key: str = "") -> dict:
-    """Collect facts in parallel. Returns {'facts': [...], 'errors': [...], 'query': q, 'country': c}."""
+def plan_research(_api_key: str, model: str, topic: str, keywords: str, country: str) -> dict:
+    try:
+        plan = groq_json(Groq(api_key=_api_key), model, [
+            {"role": "system", "content": PLANNER_PROMPT},
+            {"role": "user", "content": f"Topic: {topic}\nKeywords: {keywords or '-'}\nDefault country: {country}"},
+        ], 0.2)
+        return plan if isinstance(plan, dict) else {}
+    except Exception:
+        return {}
+
+
+def _stems(text: str) -> set:
+    return {w[:5] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOP}
+
+
+def keyword_relevance(topic: str, must: list, fact: dict) -> float:
+    """0-10 score from word overlap (used when no AI key is available, and as a sanity check)."""
+    t, f = _stems(topic + " " + " ".join(must)), _stems(fact["text"] + " " + fact.get("source", ""))
+    if not t:
+        return 5.0
+    score = 10 * len(t & f) / max(3, min(len(t), 6))
+    if must and not any(m.lower()[:5] in (fact["text"] + fact.get("source", "")).lower() for m in must):
+        score = min(score, 4.0)
+    return round(min(10.0, score), 1)
+
+
+def judge_relevance(api_key: str, model: str, topic: str, facts: list) -> dict:
+    if not (api_key and facts):
+        return {}
+    listing = "\n".join(f"[{f['id']}] ({f['kind']}) {f['text']} — {f['source']}" for f in facts)
+    try:
+        js = groq_json(Groq(api_key=api_key), model, [
+            {"role": "system", "content": JUDGE_PROMPT},
+            {"role": "user", "content": f"TOPIC: {topic}\n\nFACTS:\n{listing}"},
+        ], 0.0)
+        return {int(k): float(v) for k, v in (js.get("scores") or {}).items()}
+    except Exception:
+        return {}
+
+
+KEEP_PER_KIND = {"stat": 2, "background": 2, "research": 2, "news": 2, "web": 2}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def research(topic: str, keywords: str, country: str, sources: tuple, tavily_key: str = "",
+             _api_key: str = "", model: str = "", compare: bool = False) -> dict:
+    """Plan the searches, collect facts in parallel, then keep only the relevant ones."""
     from concurrent.futures import ThreadPoolExecutor
-    q = search_query(topic, keywords)
-    country = detect_country(topic, country)
+    plan = plan_research(_api_key, model, topic, keywords, country) if _api_key else {}
+    base_q = search_query(topic, keywords)
+    q_wiki = str(plan.get("wikipedia") or base_q)
+    q_pap = str(plan.get("papers") or base_q)
+    q_news = str(plan.get("news") or base_q)
+    must = [str(m) for m in (plan.get("must_words") or []) if str(m).strip()][:4]
+    plan_country = str(plan.get("country") or "").strip()
+    country = plan_country if plan_country in COUNTRIES else detect_country(topic, country)
+    codes = plan.get("indicators") if isinstance(plan.get("indicators"), list) else None
     jobs = {
-        "wb": lambda: fetch_worldbank(topic + " " + keywords, country),
-        "wiki": lambda: fetch_wikipedia(q),
-        "papers": lambda: fetch_openalex(q),
-        "news": lambda: fetch_news(q, country),
-        "web": lambda: fetch_tavily(q, tavily_key) if tavily_key else [],
+        "wb": lambda: fetch_worldbank(topic + " " + keywords, country, codes, compare),
+        "wiki": lambda: fetch_wikipedia(q_wiki),
+        "papers": lambda: fetch_openalex(q_pap),
+        "news": lambda: fetch_news(q_news, country),
+        "web": lambda: fetch_tavily(q_news, tavily_key) if tavily_key else [],
     }
     names = {v: k for k, v in SOURCE_OPTIONS.items()}
     facts, errors = [], []
@@ -950,7 +1117,24 @@ def research(topic: str, keywords: str, country: str, sources: tuple, tavily_key
             uniq.append(f)
     for i, f in enumerate(uniq, 1):
         f["id"] = i
-    return {"facts": uniq, "errors": errors, "query": q, "country": country}
+
+    # ---- relevance: AI judge if possible, otherwise word overlap
+    scores = judge_relevance(_api_key, model, topic + (f" ({keywords})" if keywords else ""), uniq)
+    for f in uniq:
+        kw = keyword_relevance(topic + " " + keywords, must, f)
+        if f["kind"] == "stat" and codes is not None:
+            kw = max(kw, 7.0)  # the planner chose this statistic on purpose
+        f["score"] = scores.get(f["id"], kw)
+    dropped = sum(1 for f in uniq if f["score"] < 5)
+    kept = []
+    for kind, n in KEEP_PER_KIND.items():
+        group = sorted((f for f in uniq if f["kind"] == kind and f["score"] >= 5), key=lambda f: -f["score"])
+        kept += group[:n]
+    for i, f in enumerate(kept, 1):
+        f["id"] = i
+    queries = f"Wikipedia “{q_wiki}” · papers “{q_pap}” · news “{q_news}”"
+    return {"facts": kept, "errors": errors, "query": queries, "country": country,
+            "dropped": dropped, "planned": bool(plan)}
 
 
 FACT_BADGE = {"stat": ("📊", "Statistic"), "background": ("📖", "Background"), "research": ("🔬", "Research"),
@@ -1013,13 +1197,13 @@ def facts_only_post(topic: str, facts: list, bold: bool, bold_hook: bool) -> dic
     if stats:
         body.append("📊 **The numbers**\n" + "\n".join(f"🔹 {f['text']}" for f in stats))
     if by["background"]:
-        body.append("📖 **Background**\n" + "\n".join(f"🔹 {f['text']}" for f in by["background"][:3]))
+        body.append("📖 **Background**\n" + "\n".join(f"🔹 {f['text']}" for f in by["background"][:2]))
     if by["research"]:
         body.append("🔬 **What research finds**\n" + "\n".join(
-            f"🔹 {f['text']} — {f['short']}" for f in by["research"][:3]))
+            f"🔹 {f['text']} — {f['short']}" for f in by["research"][:2]))
     if by["news"]:
         body.append("📰 **In the news**\n" + "\n".join(
-            f"🔹 {f['text']} — {f['short']}" for f in by["news"][:4]))
+            f"🔹 {f['text']} — {f['short']}" for f in by["news"][:2]))
     if by["web"]:
         body.append("🌐 **From analysts and the web**\n" + "\n".join(
             f"🔹 {f['text']} — {f['short']}" for f in by["web"][:3]))
@@ -2484,60 +2668,68 @@ st.markdown(
 # ---- Brief form -------------------------------------------------------------
 section("1 · Your post idea", "violet", "pick a template and describe the topic")
 with st.form("brief"):
+    topic = st.text_area(
+        "What should the post be about?",
+        placeholder="e.g. How neural networks learn  ·  Why students drop out of university  ·  5 Excel tricks",
+        height=100,
+    )
     c0a, c0b = st.columns(2)
     template = c0a.selectbox("Template", list(TEMPLATES), index=0)
     style = c0b.selectbox("Style", list(STYLES), index=0)
-    mode = st.radio(
-        "Where should the content come from?",
-        ["📚 Real sources (facts with links)", "🤖 AI only (no sources)"], horizontal=True, key="content_mode",
-        help="Real sources: World Bank, Wikipedia, research papers and news are searched first, and the "
-             "post is built only from the facts you approve.",
-    )
-    topic = st.text_area(
-        "What should the post be about?",
-        placeholder="e.g. How neural networks learn: backpropagation explained simply",
-        height=110,
-    )
-    facts = st.text_area(
-        "Your facts, numbers or details (optional)",
-        placeholder="Anything the post must include exactly: results, names, dates, links…",
-        height=70,
-    )
-    r1, r2 = st.columns([1, 2])
-    country = r1.selectbox("Country for statistics", list(COUNTRIES), index=0)
-    tavily_key = cfg("TAVILY_API_KEY")
-    src_opts = [k for k in SOURCE_OPTIONS if SOURCE_OPTIONS[k] != "web" or tavily_key]
-    src_pick = r2.multiselect("Sources to search", src_opts, default=src_opts)
-    c1, c2 = st.columns(2)
-    audience = c1.text_input("Target audience", placeholder="e.g. CS students, junior developers")
-    keywords = c2.text_input("SEO keywords (comma-separated)", placeholder="machine learning, AI basics")
-    c3, c4 = st.columns(2)
-    tone = c3.selectbox(
-        "Tone",
-        ["Educational", "Professional", "Conversational", "Bold / contrarian", "Storytelling", "Inspirational"],
-    )
-    goal = c4.selectbox(
-        "Goal",
-        ["Saves & shares (learning)", "Engagement (comments)", "Thought leadership", "Followers",
-         "Lead generation", "Drive traffic to a link", "Hiring / recruiting"],
-    )
-    c5, c6 = st.columns(2)
-    cta_style = c5.selectbox(
-        "CTA style",
-        ["Save / repost this", "Question to spark comments", "Follow for more",
-         "DM me / book a call", "Visit link in comments"],
-    )
-    length = c6.selectbox("Length", list(LENGTH_TARGETS), index=2)
-    cx1, cx2, cx3 = st.columns(3)
-    polish = cx1.checkbox("Editor pass (sharper hook + logic)", value=True,
-                          help="A second AI read that rewrites weak hooks, vague points and broken logic. Takes a few seconds more.")
-    bold_hook = cx2.checkbox("Bold first line of hook", value=True)
-    bold = cx3.checkbox(
-        "Bold headings (Unicode bold)",
-        value=True,
-        help="LinkedIn has no markdown; bold uses Unicode characters. Screen readers may read them poorly.",
-    )
-    submitted = st.form_submit_button("🚀 Find facts / Generate post", type="primary", **WIDE)
+    with st.expander("⚙️ More options (optional)"):
+        mode = st.radio(
+            "Content",
+            ["⚡ Informative, auto-checked (recommended)", "📚 Review facts first", "🤖 AI only (no checking)"],
+            key="content_mode",
+            help="Auto-checked: Wikipedia and news are searched quietly so names, numbers and events are "
+                 "accurate, and the AI explains around them. Review facts first: you approve every fact.",
+        )
+        facts = st.text_area(
+            "Your facts, numbers or details",
+            placeholder="Anything the post must include exactly: results, names, dates, links…",
+            height=70,
+        )
+        r1, r2 = st.columns([1, 2])
+        country = r1.selectbox("Country (for news and statistics)", list(COUNTRIES), index=0)
+        tavily_key = cfg("TAVILY_API_KEY")
+        src_opts = [k for k in SOURCE_OPTIONS if SOURCE_OPTIONS[k] != "web" or tavily_key]
+        src_default = [k for k in src_opts if SOURCE_OPTIONS[k] in ("wiki", "news")]
+        src_pick = r2.multiselect("Sources to check", src_opts, default=src_default,
+                                  help="Wikipedia + News by default. Add 'World Bank statistics' when numbers fit "
+                                       "the topic, or 'Research papers' for academic findings.")
+        oc1, oc2 = st.columns(2)
+        compare_world = oc1.checkbox("Compare with world average (statistics only)", value=False)
+        add_sources = oc2.checkbox("Add a 📚 Sources line to the post", value=False)
+        c1, c2 = st.columns(2)
+        audience = c1.text_input("Target audience", placeholder="e.g. CS students, junior developers")
+        keywords = c2.text_input("Search / SEO keywords", placeholder="machine learning, AI basics")
+        c3, c4 = st.columns(2)
+        tone = c3.selectbox(
+            "Tone",
+            ["Educational", "Professional", "Conversational", "Bold / contrarian", "Storytelling", "Inspirational"],
+        )
+        goal = c4.selectbox(
+            "Goal",
+            ["Saves & shares (learning)", "Engagement (comments)", "Thought leadership", "Followers",
+             "Lead generation", "Drive traffic to a link", "Hiring / recruiting"],
+        )
+        c5, c6 = st.columns(2)
+        cta_style = c5.selectbox(
+            "CTA style",
+            ["Save / repost this", "Question to spark comments", "Follow for more",
+             "DM me / book a call", "Visit link in comments"],
+        )
+        length = c6.selectbox("Length", list(LENGTH_TARGETS), index=2)
+        cx1, cx2, cx3 = st.columns(3)
+        polish = cx1.checkbox("Editor pass (sharper hook + logic)", value=True,
+                              help="A second AI read that rewrites weak hooks, vague points and broken logic.")
+        bold_hook = cx2.checkbox("Bold first line of hook", value=True)
+        bold = cx3.checkbox(
+            "Bold headings (Unicode bold)",
+            value=True,
+            help="LinkedIn has no markdown; bold uses Unicode characters. Screen readers may read them poorly.",
+        )
+    submitted = st.form_submit_button("🚀 Generate post", type="primary", **WIDE)
 
 def apply_result(res: dict, bold_hook: bool, bold: bool) -> None:
     """Put a generated post (AI or facts-only) into the editor and picture fields."""
@@ -2571,23 +2763,48 @@ if submitted:
         topic=topic.strip(), facts=facts.strip(), audience=audience.strip(),
         keywords=keywords.strip(), tone=tone, goal=goal, cta_style=cta_style,
         target_chars=LENGTH_TARGETS[length], bold=bold, template=template, style=style,
-        polish=polish, bold_hook=bold_hook,
+        polish=polish, bold_hook=bold_hook, add_sources=add_sources,
     )
     if not topic.strip():
         st.warning("Describe the topic first.")
+    elif mode.startswith("⚡"):
+        if not groq_key:
+            st.error("Add your Groq API key in the sidebar (or set GROQ_API_KEY).")
+        else:
+            found = {"facts": [], "errors": [], "query": "", "country": country}
+            if src_pick:
+                with st.spinner("Checking Wikipedia and the news for accurate facts…"):
+                    try:
+                        found = research(topic.strip(), keywords.strip(), country,
+                                         tuple(SOURCE_OPTIONS[k] for k in src_pick), tavily_key,
+                                         _api_key=groq_key, model=model, compare=compare_world)
+                    except Exception:
+                        pass
+            used = [f for f in found["facts"] if f.get("score", 10) >= 6]
+            with st.spinner(f"Writing an informative post with {model}…"):
+                try:
+                    res = generate_post(groq_key, model, temperature,
+                                        dict(brief, source_facts=used, grounded=True))
+                    apply_result(res, bold_hook, bold)
+                    st.session_state.research = None
+                    st.session_state.auto_facts = used
+                except Exception as e:
+                    st.error(friendly_groq_error(e))
     elif mode.startswith("📚"):
         with st.spinner("Searching World Bank, Wikipedia, research papers and news…"):
             found = research(topic.strip(), keywords.strip(), country,
-                             tuple(SOURCE_OPTIONS[k] for k in src_pick), tavily_key)
+                             tuple(SOURCE_OPTIONS[k] for k in src_pick), tavily_key,
+                             _api_key=groq_key or "", model=model, compare=compare_world)
         st.session_state.research = found
         st.session_state.research_brief = brief
         for f in found["facts"]:
-            st.session_state[f"fact_{f['id']}"] = True
+            st.session_state[f"fact_{f['id']}"] = f.get("score", 10) >= 7
         st.session_state.editor = ""
     elif not groq_key:
         st.error("Add your Groq API key in the sidebar (or set GROQ_API_KEY).")
     else:
         st.session_state.research = None
+        st.session_state.auto_facts = []
         with st.spinner(f"Writing with {model}…"):
             try:
                 apply_result(generate_post(groq_key, model, temperature, brief), bold_hook, bold)
@@ -2597,7 +2814,10 @@ if submitted:
 # ---- Facts found ----------------------------------------------------------
 found = st.session_state.get("research")
 if found:
-    section("📚 Facts found", "blue", f"searched: “{found['query']}” · statistics for {found['country']}")
+    section("📚 Facts found", "blue", f"statistics for {found['country']}")
+    st.caption("Searched " + found["query"] + (f" · {found['dropped']} off-topic results removed" if found.get("dropped") else ""))
+    if not found.get("planned"):
+        st.caption("Tip: with a Groq key the searches are planned and checked by AI, which makes them much more relevant.")
     if found["errors"]:
         st.caption("Some sources didn't answer: " + "; ".join(found["errors"]))
     if not found["facts"]:
@@ -2611,7 +2831,10 @@ if found:
             fc1, fc2 = st.columns([0.06, 0.94])
             fc1.checkbox(" ", key=f"fact_{f['id']}", label_visibility="collapsed")
             link = f" · [open source]({f['url']})" if f.get("url") else ""
-            fc2.markdown(f"**{icon} {label}** · {f['text']}  \n<small>— {f['source']}{link}</small>",
+            sc_ = f.get("score")
+            badge = (f" · <span style='color:{'#059669' if sc_ >= 7 else '#D97706'}'>relevance {sc_:.0f}/10</span>"
+                     if sc_ is not None else "")
+            fc2.markdown(f"**{icon} {label}** · {f['text']}  \n<small>— {f['source']}{link}{badge}</small>",
                          unsafe_allow_html=True)
         chosen = [f for f in found["facts"] if st.session_state.get(f"fact_{f['id']}")]
         rb = st.session_state.get("research_brief", {})
@@ -2651,6 +2874,12 @@ if st.session_state.editor:
     if st.session_state.trimmed:
         st.info("The draft ran long, so it was trimmed at a natural break. The hook, CTA and hashtags were kept.")
 
+    if st.session_state.get("auto_facts"):
+        with st.expander(f"✅ Checked against {len(st.session_state.auto_facts)} facts from trusted sources"):
+            for f in st.session_state.auto_facts:
+                icon, label = FACT_BADGE[f["kind"]]
+                link = f" · [open]({f['url']})" if f.get("url") else ""
+                st.markdown(f"{icon} {f['text']}  \n<small>— {f['source']}{link}</small>", unsafe_allow_html=True)
     st.text_area("Post", key="editor", height=420, label_visibility="collapsed")
     edited = st.session_state.editor
     st.caption("Tip: wrap words in **double asterisks** and click 'Apply bold' to make them bold.")
